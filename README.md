@@ -11,9 +11,17 @@ candidate is valid iff its normalized length is 15–34, it matches
 `/^[A-Z]{2}\d{2}[A-Z0-9]+$/`, and the rearranged number (first 4 characters
 moved to the end, A–Z replaced by 10–35) is congruent to 1 mod 97.
 
-The implementation is a single byte-level pass with an incremental mod-97
-checksum (no BigInt, no regex, no per-line string allocation), writing output
-bytes directly into a preallocated buffer, since fastest total CPU time wins.
+v2 makes the BBAN loop branchless: each byte maps through lookup tables to
+a (multiplier, addend) pair, so a checksum step is a single
+`mod = MOD97[mod * MUL[b] + ADD[b]]`. Digits are (10, d), letters of either
+case are (100, 10–35), space is the identity (1, 0) so spaced IBANs need
+no separate pass, and any other byte routes to a poison value that marks
+the line invalid. The normalized length is counted in the same loop from
+a bit packed into the multiplier table. The 4-character head is read
+positionally in the common case, with a short non-space scan as fallback
+for spaced or malformed heads. Output bytes go straight into a growable
+buffer — no per-line strings, regexes or arrays — since fastest total CPU
+time wins.
 
 ## Run
 

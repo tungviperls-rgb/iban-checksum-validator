@@ -1,4 +1,4 @@
-// Fastest Bulk IBAN Checksum Validator in Node
+// Fastest Bulk IBAN Checksum Validator in Node (v2)
 //
 // Input : one candidate IBAN per line (spaces anywhere, any case).
 // Output: "<CC> VALID" or "<CC> INVALID" per line, where <CC> is the first
@@ -17,31 +17,72 @@
 //                  ($MAKEFUN_OUTPUT_DIR or /output).
 //   * Pipe mode  - otherwise stdin is validated into stdout.
 //
-// Speed notes: everything runs on raw bytes in a single pass per line.
-// The mod-97 checksum never needs BigInt: the rearranged number is
-// BBAN * 10^6 + HEAD (the first 4 characters always expand to exactly
-// 6 digits: two letters -> 4 digits, plus two check digits), and
-// 10^6 mod 97 = 27, so the checksum is (bbanMod * 27 + head) % 97 with
-// bbanMod accumulated incrementally. Output is written byte-by-byte into
-// a growable Buffer; no per-line strings, regexes or arrays are allocated.
+// Speed notes (v2 vs v1's per-byte classification branches): the BBAN loop
+// is branchless. Every byte maps through two tables to (multiplier, addend)
+// so one step is mod = MOD97[mod * MUL[b] + ADD[b]]: digits are (10, d),
+// letters either case are (100, 10..35), space is the identity (1, 0) so
+// spaced IBANs need no separate pass, and any other byte is (0, 10000),
+// which lands on a poison value (200) that propagates through MOD97 and
+// marks the line invalid. The normalized length is counted in the same
+// loop via the high bit packed into MUL (set for every byte except space).
+// The first 4 characters are read positionally when they already look like
+// CC + check digits (the common case); otherwise a short scan collects the
+// first 4 non-space characters, which also decides the country code for
+// short or malformed lines. The checksum identity is unchanged from v1:
+// the rearranged number is BBAN * 10^6 + HEAD and 10^6 mod 97 = 27, so
+// validity is (bbanMod * 27 + head) % 97 === 1. Output bytes are stored
+// directly into a growable Buffer; no per-line strings or arrays.
 
 import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
-// Byte classification in one lookup: digits map to 0-9, letters (either
-// case) to 20-45 (value + 10, so the letter value is c - 10), everything
-// else to 63. MOD97[v] = v % 97 for v < 10000, replacing the modulo in the
-// hot loop (benchmarked ~1.4x faster than range checks + % on 1M lines).
-const CLS = new Uint8Array(256).fill(63);
-for (let d = 0; d < 10; d++) CLS[48 + d] = d;
-for (let l = 0; l < 26; l++) {
-  CLS[65 + l] = 20 + l;
-  CLS[97 + l] = 20 + l;
+// MUL[b]: low 7 bits = checksum multiplier (10 digit, 100 letter, 1 space,
+// 0 invalid); high bit = 1 when the byte counts toward normalized length
+// (everything except space). ADD[b]: digit value, letter value 10..35,
+// 0 for space, 10000 (poison trigger) for anything else.
+const MUL = new Uint8Array(256);
+const ADD = new Uint16Array(256).fill(10000);
+// LV[b]: letter value 10..35 or 255. DV[b]: digit value 0..9 or 255.
+const LV = new Uint8Array(256).fill(255);
+const DV = new Uint8Array(256).fill(255);
+for (let d = 0; d < 10; d++) {
+  MUL[48 + d] = 10;
+  ADD[48 + d] = d;
+  DV[48 + d] = d;
 }
-const MOD97 = new Uint8Array(10000);
-for (let v = 0; v < 10000; v++) MOD97[v] = v % 97;
+for (let l = 0; l < 26; l++) {
+  MUL[65 + l] = 100;
+  ADD[65 + l] = 10 + l;
+  LV[65 + l] = 10 + l;
+  MUL[97 + l] = 100;
+  ADD[97 + l] = 10 + l;
+  LV[97 + l] = 10 + l;
+}
+MUL[32] = 1; // space: identity step
+ADD[32] = 0;
+for (let b = 0; b < 256; b++) if (b !== 32) MUL[b] |= 128;
+
+// MOD97[v] = v % 97 for every reachable legitimate index (digit step
+// <= 96*10+9 = 969, letter step <= 96*100+35 = 9635), plus poison routing:
+// an invalid byte computes index 10000 -> 200, and from mod = 200 every
+// further step (200*10+d = 2000..2009, 200*100+L = 20010..20035,
+// 200*1+0 = 200, 0*200+10000 = 10000) stays at 200. None of those indices
+// is reachable from a legitimate mod < 97, so 200 unambiguously means
+// "line contained an invalid byte".
+const MOD97 = new Uint8Array(20036);
+for (let v = 0; v < 20036; v++) MOD97[v] = v % 97;
+for (let v = 2000; v <= 2009; v++) MOD97[v] = 200;
+MOD97[10000] = 200;
+for (let v = 20010; v <= 20035; v++) MOD97[v] = 200;
 
 function processBuffer(buf) {
+  // Local aliases for the lookup tables: measurably faster than repeated
+  // module-scope loads in the hot loop.
+  const mul = MUL;
+  const add = ADD;
+  const mod97 = MOD97;
+  const lv = LV;
+  const dv = DV;
   const n = buf.length;
   let cap = n + 64;
   let out = Buffer.allocUnsafe(cap);
@@ -49,46 +90,75 @@ function processBuffer(buf) {
   let i = 0;
 
   while (i < n) {
-    let len = 0; // length after stripping spaces
-    let cc0 = 0; // first normalized byte
-    let cc1 = 0; // second normalized byte
-    let valid = 1;
-    let mod = 0; // BBAN (chars from index 4 on) mod 97, built incrementally
+    const nl = buf.indexOf(10, i);
+    let end = nl === -1 ? n : nl;
+    if (end > i && buf[end - 1] === 13) end--; // strip CR of CRLF
+    let cc0 = 88; // 'X'
+    let cc1 = 88;
     let head = 0; // numeric value of the first 4 chars (<= 353599)
+    let j = -1; // start of BBAN, -1 until the head is accepted
 
-    for (; i < n; i++) {
-      const b = buf[i];
-      if (b === 10) break; // '\n'
-      if (b === 32) continue; // strip spaces
-      if (b === 13 && (i + 1 === n || buf[i + 1] === 10)) continue; // CRLF
-      const c = CLS[b];
-      if (len >= 4) {
-        if (c < 10) mod = MOD97[mod * 10 + c];
-        else if (c < 46) mod = MOD97[mod * 100 + c - 10];
-        else valid = 0;
-      } else if (len < 2) {
-        if (len === 0) cc0 = b >= 97 && b <= 122 ? b - 32 : b;
-        else cc1 = b >= 97 && b <= 122 ? b - 32 : b;
-        if (c >= 20 && c < 46) head = head * 100 + c - 10; // A=10 .. Z=35
-        else valid = 0;
-      } else {
-        if (c < 10) head = head * 10 + c;
-        else valid = 0;
-      }
-      len++;
-      if (len > 34) {
-        // Too long: verdict and country code are already known, so skip
-        // straight to the end of the line with a native memchr.
-        valid = 0;
-        const nl = buf.indexOf(10, i);
-        i = nl === -1 ? n : nl;
-        break;
+    if (end - i >= 4) {
+      const lv0 = lv[buf[i]];
+      const lv1 = lv[buf[i + 1]];
+      const dv2 = dv[buf[i + 2]];
+      const dv3 = dv[buf[i + 3]];
+      if (lv0 < 36 && lv1 < 36 && dv2 < 10 && dv3 < 10) {
+        cc0 = buf[i] & 223; // uppercase (letter confirmed)
+        cc1 = buf[i + 1] & 223;
+        head = ((lv0 * 100 + lv1) * 10 + dv2) * 10 + dv3;
+        j = i + 4;
       }
     }
-    if (i < n && buf[i] === 10) i++; // consume the newline
+    if (j === -1) {
+      // Head is not positional (spaces inside it, short line, or garbage):
+      // collect the first 4 non-space characters. The country code is the
+      // first two of them when both are letters, else "XX"; a head that
+      // is not letter-letter-digit-digit makes the line invalid outright.
+      let cnt = 0;
+      let lv0 = 255;
+      let lv1 = 255;
+      let dv2 = 255;
+      let dv3 = 255;
+      let k = i;
+      for (; k < end && cnt < 4; k++) {
+        const b = buf[k];
+        if (b === 32) continue;
+        if (cnt === 0) {
+          lv0 = lv[b];
+          cc0 = b & 223;
+        } else if (cnt === 1) {
+          lv1 = lv[b];
+          cc1 = b & 223;
+        } else if (cnt === 2) dv2 = dv[b];
+        else dv3 = dv[b];
+        cnt++;
+      }
+      if (lv0 >= 36 || lv1 >= 36) {
+        cc0 = 88;
+        cc1 = 88;
+      }
+      if (cnt === 4 && lv0 < 36 && lv1 < 36 && dv2 < 10 && dv3 < 10) {
+        head = ((lv0 * 100 + lv1) * 10 + dv2) * 10 + dv3;
+        j = k;
+      }
+    }
 
-    if (len < 15 || len > 34) valid = 0;
-    else if (valid && (mod * 27 + head) % 97 !== 1) valid = 0;
+    let valid = 0;
+    if (j !== -1) {
+      let mod = 0; // BBAN mod 97, built incrementally
+      let cnt = 4; // normalized length so far
+      for (; j < end; j++) {
+        const b = buf[j];
+        const mx = mul[b];
+        mod = mod97[mod * (mx & 127) + add[b]];
+        cnt += mx >> 7;
+        if (mod === 200) break; // invalid byte: verdict already known
+      }
+      if (mod !== 200 && cnt >= 15 && cnt <= 34 && (mod * 27 + head) % 97 === 1) {
+        valid = 1;
+      }
+    }
 
     if (o + 11 > cap) {
       const grown = Buffer.allocUnsafe(cap * 2 + 64);
@@ -96,14 +166,8 @@ function processBuffer(buf) {
       out = grown;
       cap = grown.length;
     }
-    // Country code only when the candidate starts with two ASCII letters.
-    if (cc0 >= 65 && cc0 <= 90 && cc1 >= 65 && cc1 <= 90) {
-      out[o++] = cc0;
-      out[o++] = cc1;
-    } else {
-      out[o++] = 88; // 'X'
-      out[o++] = 88;
-    }
+    out[o++] = cc0;
+    out[o++] = cc1;
     out[o++] = 32; // ' '
     if (valid) {
       out[o++] = 86; // V
@@ -121,6 +185,7 @@ function processBuffer(buf) {
       out[o++] = 68; // D
     }
     out[o++] = 10; // '\n'
+    i = nl === -1 ? n : nl + 1;
   }
 
   return out.subarray(0, o);
